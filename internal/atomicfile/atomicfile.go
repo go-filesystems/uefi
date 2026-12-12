@@ -27,7 +27,8 @@ var (
 
 // Write replaces path with data: a temp file in the same directory is written,
 // fsynced and renamed over the target, then the directory is fsynced. The mode
-// of an existing file is kept; a symlink is followed so the link survives; a
+// and, where the caller may set them, the owner and group of an existing file
+// are kept (hard links to it are not: the target gets a new inode); a symlink is followed so the link survives; a
 // read-only target is refused (replacing by rename would bypass its
 // protection).
 func Write(path string, data []byte) error {
@@ -35,12 +36,13 @@ func Write(path string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("uefi: resolve %s: %w", path, err)
 	}
-	mode := os.FileMode(0o644)
-	if st, err := os.Stat(target); err == nil {
-		mode = st.Mode().Perm()
-		if mode&0o200 == 0 {
-			return fmt.Errorf("uefi: store %s is read-only: %w", path, fs.ErrPermission)
-		}
+	st, err := os.Stat(target)
+	if err != nil {
+		return fmt.Errorf("uefi: stat %s: %w", path, err)
+	}
+	mode := st.Mode().Perm()
+	if mode&0o200 == 0 {
+		return fmt.Errorf("uefi: store %s is read-only: %w", path, fs.ErrPermission)
 	}
 	dir := filepath.Dir(target)
 	f, err := createTemp(dir, "."+filepath.Base(target)+".tmp-*")
@@ -59,6 +61,7 @@ func Write(path string, data []byte) error {
 	if err := f.Chmod(mode); err != nil {
 		return fail(fmt.Errorf("uefi: chmod temp: %w", err))
 	}
+	keepOwner(tmp, st)
 	if err := f.Sync(); err != nil {
 		return fail(fmt.Errorf("uefi: fsync temp: %w", err))
 	}

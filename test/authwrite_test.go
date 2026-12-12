@@ -248,6 +248,9 @@ func TestWriteAuthenticatedVariable(t *testing.T) {
 	if v.Attributes&fsuefi.AttrTimeBasedAuthenticatedWriteAccess == 0 {
 		t.Fatal("stored PK missing time-based-auth attribute")
 	}
+	if !bytes.Equal(v.TimeStamp[:], ts.Marshal()) {
+		t.Fatalf("header TimeStamp = %x, want the signed %x", v.TimeStamp, ts.Marshal())
+	}
 
 	// The stored data must be [descriptor || data]; the descriptor must parse
 	// and the trailing bytes must equal the original signature list.
