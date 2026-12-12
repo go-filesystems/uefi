@@ -2,6 +2,7 @@ package atomicfile
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,9 +102,33 @@ func TestResolveAndCreateFailure(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	evalSymlinks = oldE
-	createTemp = func(string, string) (file, error) { return nil, errBoom }
-	if err := Write(p, nil); !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "create temp") {
+	// A usable file comes back WITH the error: only the guard stops the write.
+	createTemp = func(dir, pat string) (file, error) {
+		f, err := os.CreateTemp(dir, pat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, errBoom
+	}
+	if err := Write(p, []byte("new")); !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "create temp") {
 		t.Fatalf("err = %v", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "old" {
+		t.Fatalf("store = %q, want old", b)
+	}
+}
+
+func TestStatFailure(t *testing.T) {
+	p := setup(t)
+	old := evalSymlinks
+	defer func() { evalSymlinks = old }()
+	evalSymlinks = func(string) (string, error) { return p + ".missing", nil }
+	err := Write(p, []byte("new"))
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "stat") {
+		t.Fatalf("err = %v, want a stat failure", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "old" {
+		t.Fatalf("store = %q, want old", b)
 	}
 }
 
