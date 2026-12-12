@@ -9,9 +9,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"unicode/utf16"
 
+	"github.com/go-filesystems/uefi/internal/atomicfile"
 	"github.com/go-volumes/safeio"
 )
 
@@ -413,53 +413,7 @@ func (s *store) flush(vars []Variable) error {
 // directory, fsync it, rename it over the target, fsync the directory. The mode
 // of an existing file is kept; a symlink is followed so the link survives.
 func writeFileAtomic(path string, data []byte) error {
-	target, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return fmt.Errorf("uefi: resolve %s: %w", path, err)
-	}
-	mode := os.FileMode(0o644)
-	if st, err := os.Stat(target); err == nil {
-		mode = st.Mode().Perm()
-		// Replacing by rename would bypass a read-only file's protection.
-		if mode&0o200 == 0 {
-			return fmt.Errorf("uefi: store %s is read-only: %w", path, fs.ErrPermission)
-		}
-	}
-	dir := filepath.Dir(target)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("uefi: create temp: %w", err)
-	}
-	tmp := f.Name()
-	fail := func(err error) error {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		return fail(fmt.Errorf("uefi: write temp: %w", err))
-	}
-	if err := f.Chmod(mode); err != nil {
-		return fail(fmt.Errorf("uefi: chmod temp: %w", err))
-	}
-	if err := f.Sync(); err != nil {
-		return fail(fmt.Errorf("uefi: fsync temp: %w", err))
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("uefi: close temp: %w", err)
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("uefi: rename temp: %w", err)
-	}
-	// Make the rename itself durable. Some platforms cannot fsync a directory;
-	// the data is already in place, so that is not an error.
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
-	}
-	return nil
+	return atomicfile.Write(path, data)
 }
 
 // buildStore constructs the full file bytes: original prefix (FV
@@ -626,14 +580,6 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 //	40..44  DataSize
 //	44..60  VendorGuid
 func parseOneVariable(data []byte, off, end uint32, authVars bool) (parsedRecord, error) {
-	pr, err := parseOneVariable0(data, off, end, authVars)
-	if err != nil {
-		return parsedRecord{next: end}, err
-	}
-	return pr, nil
-}
-
-func parseOneVariable0(data []byte, off, end uint32, authVars bool) (parsedRecord, error) {
 	if off+2 > end || binary.LittleEndian.Uint16(data[off:off+2]) != VariableData {
 		return parsedRecord{}, errors.New("end of variable region")
 	}

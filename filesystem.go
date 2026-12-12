@@ -116,8 +116,5 @@ func (s *store) Rename(oldPath, newPath string) error {
 	if err := s.Set(v); err != nil {
 		return fmt.Errorf("uefi: Rename %q → %q: %w", oldPath, newPath, err)
 	}
-	if err := s.Delete(oldPath, DefaultNamespaceGUID); err != nil {
-		return fmt.Errorf("uefi: Rename %q → %q: delete original: %w", oldPath, newPath, err)
-	}
-	return nil
+	return s.Delete(oldPath, DefaultNamespaceGUID)
 }
