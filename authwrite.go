@@ -282,12 +282,17 @@ func WriteAuthenticatedVariable(s VariableStore, name string, guid GUID, attrs A
 	payload = append(payload, desc...)
 	payload = append(payload, data...)
 
-	if err := s.Set(Variable{
+	v := Variable{
 		Name:       name,
 		GUID:       guid,
 		Attributes: attrs,
 		Data:       payload,
-	}); err != nil {
+	}
+	// The header TimeStamp is the descriptor's (UEFI 2.10 §8.2.2): the next
+	// time-based write is checked against it. Ignored by a non-authenticated
+	// store, which has no such field.
+	copy(v.TimeStamp[:], ts.Marshal())
+	if err := s.Set(v); err != nil {
 		return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: %w", name, err)
 	}
 	return nil

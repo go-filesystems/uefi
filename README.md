@@ -17,8 +17,9 @@ Targets the non-authenticated NvVar store (`OVMF_VARS.fd`, `QEMU_VARS.fd`). Typi
 | Open / Close | ✅ | Parses NvVar variable store header |
 | List | ✅ | Returns all valid (non-deleted) variables |
 | Get | ✅ | Lookup by name + GUID |
-| Set | ✅ | Create or replace; rewrites store atomically |
+| Set | ✅ | Create or replace; rewrites store atomically (temp file in the same directory, fsync, rename, fsync of the directory; a read-only store file is refused) |
 | Delete | ✅ | Removes a variable; rewrites store atomically |
+| Rewrite fidelity | ✅ | Authenticated-variable `MonotonicCount` / `TimeStamp` / `PubKeyIndex` are kept (fields of `Variable`); records the parser cannot interpret are kept byte for byte; in-delete-transition (0x3E) records with no newer copy are honoured; a store with unerased bytes after its last record is refused for writing rather than having them destroyed |
 | Boot variables | ✅ | `BootOrder` / `Boot####` / `BootNext` / `Timeout` semantic layer with `EFI_LOAD_OPTION` + device-path parse/marshal |
 | Secure Boot enrolment | ✅ | `EnrollSecureBootKeys` (PK/KEK/db) over `EFI_SIGNATURE_LIST` |
 | Format a fresh store | ✅ | `Format` (raw non-auth layout) / `FormatOVMF` (FV-wrapped + auth layout real QEMU OVMF prebuilts use, x86_64 or aarch64) |

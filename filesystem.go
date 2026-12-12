@@ -109,12 +109,15 @@ func (s *store) Rename(oldPath, newPath string) error {
 	if err != nil {
 		return fmt.Errorf("uefi: Rename %q: %w", oldPath, err)
 	}
+	if oldPath == newPath {
+		return nil // renaming onto itself must not delete the variable
+	}
 	v.Name = newPath
 	if err := s.Set(v); err != nil {
 		return fmt.Errorf("uefi: Rename %q → %q: %w", oldPath, newPath, err)
 	}
-	// Delete cannot fail here: oldPath was confirmed present above and the
-	// store has not been modified under our feet (no concurrent access).
-	_ = s.Delete(oldPath, DefaultNamespaceGUID)
+	if err := s.Delete(oldPath, DefaultNamespaceGUID); err != nil {
+		return fmt.Errorf("uefi: Rename %q → %q: delete original: %w", oldPath, newPath, err)
+	}
 	return nil
 }

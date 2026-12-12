@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"unicode/utf16"
 
 	"github.com/go-volumes/safeio"
@@ -24,6 +25,9 @@ const (
 	VarAdded               = 0x3F // complete, valid variable
 	VarDeleted             = 0xFD // obsolete/deleted
 	varHeaderValidOnly     = 0x7F
+	// VarAdded with the VAR_IN_DELETED_TRANSITION bit cleared (0x3F & 0xFE):
+	// EDK2 still honours it when no VarAdded copy of the variable exists.
+	varAddedInTransition = 0x3E
 
 	StoreHeaderSize   = 28 // sizeof(VARIABLE_STORE_HEADER)
 	VarHeaderSize     = 32 // sizeof(VARIABLE_HEADER) — non-auth variant
@@ -103,6 +107,15 @@ type Variable struct {
 	GUID       GUID
 	Attributes Attributes
 	Data       []byte
+
+	// The authenticated-variable header fields (UEFI 2.10 §8.2.2,
+	// AUTHENTICATED_VARIABLE_HEADER). They are read from an authenticated
+	// store and written back verbatim, so a rewrite never resets the
+	// TimeStamp that time-based authentication compares against (replay
+	// protection). Zero in a non-authenticated store.
+	MonotonicCount uint64
+	TimeStamp      [16]byte // EFI_TIME
+	PubKeyIndex    uint32
 }
 
 // VariableStore provides read/write access to a UEFI NvVar variable store.
@@ -146,10 +159,12 @@ type store struct {
 	path      string
 	lim       Limits // resolved: no zero field
 	vars      []Variable
-	fvWrapped bool   // file begins with a 72-byte FV header
-	authVars  bool   // variable records use AUTHENTICATED_VARIABLE_HEADER (60 B)
-	storeOff  uint32 // byte offset of the NvVar store header
-	storeSize uint32 // total bytes covered by the NvVar store header's Size field
+	raw       [][]byte // records the parser did not understand, kept verbatim
+	dirtyTail bool     // non-0xFF bytes after the last parsed record
+	fvWrapped bool     // file begins with a 72-byte FV header
+	authVars  bool     // variable records use AUTHENTICATED_VARIABLE_HEADER (60 B)
+	storeOff  uint32   // byte offset of the NvVar store header
+	storeSize uint32   // total bytes covered by the NvVar store header's Size field
 }
 
 // Open opens a UEFI variable store file and parses its contents.
@@ -263,11 +278,11 @@ func OpenLimits(path string, lim Limits) (Store, error) {
 		s.storeSize = uint32(avail)
 	}
 
-	vars, err := parseVariables(data, s.storeOff, s.storeSize, s.authVars, s.lim.MaxVariables)
+	vars, raw, dirty, err := parseVariables(data, s.storeOff, s.storeSize, s.authVars, s.lim.MaxVariables)
 	if err != nil {
 		return nil, fmt.Errorf("uefi: parse: %w", err)
 	}
-	s.vars = vars
+	s.vars, s.raw, s.dirtyTail = vars, raw, dirty
 	return s, nil
 }
 
@@ -331,6 +346,11 @@ func (s *store) Set(v Variable) error {
 	newVars := make([]Variable, 0, len(s.vars)+1)
 	for _, existing := range s.vars {
 		if existing.Name == v.Name && existing.GUID == v.GUID {
+			// A replacement that carries no authentication header keeps the
+			// one it replaces: the TimeStamp must never go backwards.
+			if s.authVars && v.MonotonicCount == 0 && v.TimeStamp == ([16]byte{}) && v.PubKeyIndex == 0 {
+				v.MonotonicCount, v.TimeStamp, v.PubKeyIndex = existing.MonotonicCount, existing.TimeStamp, existing.PubKeyIndex
+			}
 			continue
 		}
 		newVars = append(newVars, existing)
@@ -370,13 +390,76 @@ func (s *store) flush(vars []Variable) error {
 	if len(orig) < int(s.storeOff)+StoreHeaderSize {
 		return errors.New("uefi: file too small")
 	}
+	if s.dirtyTail {
+		return errors.New("uefi: refusing to rewrite: the store holds bytes after its last parsed record that are not erased flash (they would be destroyed)")
+	}
 	payload := serializeVars(vars, s.authVars)
+	for _, r := range s.raw {
+		payload = append(payload, r...)
+	}
 	buf, err := buildStore(orig, s.storeOff, s.storeSize, payload)
 	if err != nil {
 		return err
 	}
+	if err := writeFileAtomic(s.path, buf); err != nil {
+		return err
+	}
 	s.vars = vars
-	return os.WriteFile(s.path, buf, 0o644)
+	return nil
+}
+
+// writeFileAtomic replaces path with data so that a crash leaves either the old
+// or the new file, never a truncated one: write a temp file in the same
+// directory, fsync it, rename it over the target, fsync the directory. The mode
+// of an existing file is kept; a symlink is followed so the link survives.
+func writeFileAtomic(path string, data []byte) error {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("uefi: resolve %s: %w", path, err)
+	}
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(target); err == nil {
+		mode = st.Mode().Perm()
+		// Replacing by rename would bypass a read-only file's protection.
+		if mode&0o200 == 0 {
+			return fmt.Errorf("uefi: store %s is read-only: %w", path, fs.ErrPermission)
+		}
+	}
+	dir := filepath.Dir(target)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("uefi: create temp: %w", err)
+	}
+	tmp := f.Name()
+	fail := func(err error) error {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(fmt.Errorf("uefi: write temp: %w", err))
+	}
+	if err := f.Chmod(mode); err != nil {
+		return fail(fmt.Errorf("uefi: chmod temp: %w", err))
+	}
+	if err := f.Sync(); err != nil {
+		return fail(fmt.Errorf("uefi: fsync temp: %w", err))
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("uefi: close temp: %w", err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("uefi: rename temp: %w", err)
+	}
+	// Make the rename itself durable. Some platforms cannot fsync a directory;
+	// the data is already in place, so that is not an error.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 // buildStore constructs the full file bytes: original prefix (FV
@@ -414,7 +497,7 @@ func buildStore(orig []byte, storeOff, storeSize uint32, payload []byte) ([]byte
 // over the 32-byte non-auth one — auth records carry an extra
 // MonotonicCount(8) + TimeStamp(16) + PubKeyIndex(4) prefix between
 // the Attributes field and NameSize.
-func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxVars int) ([]Variable, error) {
+func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxVars int) (vars []Variable, raws [][]byte, dirtyTail bool, err error) {
 	// Open clamps storeSize to the file, so the sum cannot wrap; the clamp to
 	// len(data) stays as the single bounds authority for any other caller.
 	end64 := int64(storeOff) + int64(storeSize)
@@ -422,8 +505,17 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 		end64 = int64(len(data))
 	}
 	end := uint32(end64)
-	var vars []Variable
+	var transitional []int // indexes into vars of in-delete-transition records
 	off := storeOff + uint32(StoreHeaderSize)
+	// Size the slice once from what the region can hold (a record is at least
+	// VarHeaderSize bytes) instead of growing it by doubling, which would copy
+	// a Variable-sized backing array about twice over.
+	if room := int((end - off) / uint32(VarHeaderSize)); end > off {
+		if room > maxVars {
+			room = maxVars
+		}
+		vars = make([]Variable, 0, room)
+	}
 	// LoopGuard backstop: every record advances `off` by at least one
 	// alignment unit, and the region is at most `end` bytes, so the walk
 	// can make at most `end` forward steps. Sizing the guard to `end`+1 (a
@@ -440,10 +532,11 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 		if err := guard.Next(); err != nil {
 			break
 		}
-		v, next, err := parseOneVariable(data, off, end, authVars)
+		rec, err := parseOneVariable(data, off, end, authVars)
 		if err != nil {
 			break
 		}
+		next := rec.next
 		// SECURITY: require strict forward progress. parseOneVariable
 		// computes `next` from attacker-controlled sizes; if a wrap (or a
 		// zero-length record) ever yielded next <= off, this loop would
@@ -452,17 +545,63 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 		if next <= off || next > end {
 			break
 		}
-		if v != nil {
+		if rec.raw != nil {
+			// Kept verbatim; counted against the same ceiling.
+			if len(raws) >= maxVars {
+				return nil, nil, false, fmt.Errorf("store holds more than %d unparsed records: %w", maxVars, safeio.ErrTooLarge)
+			}
+			raws = append(raws, rec.raw)
+		}
+		if rec.hasVar {
 			// The record count is what the file size does not bound: each
 			// 32-byte record costs ~500 bytes while it is parsed.
 			if len(vars) >= maxVars {
-				return nil, fmt.Errorf("store holds more than %d variables: %w", maxVars, safeio.ErrTooLarge)
+				return nil, nil, false, fmt.Errorf("store holds more than %d variables: %w", maxVars, safeio.ErrTooLarge)
 			}
-			vars = append(vars, *v)
+			vars = append(vars, rec.v)
+			if rec.inTransition {
+				transitional = append(transitional, len(vars)-1)
+			}
 		}
 		off = next
 	}
-	return vars, nil
+	// EDK2 honours an in-delete-transition copy only when no VarAdded copy of
+	// the same variable exists. One pass over a set: the count is attacker
+	// controlled, so no nested scan.
+	if len(transitional) > 0 {
+		type key struct {
+			name string
+			guid GUID
+		}
+		isTrans := make(map[int]bool, len(transitional))
+		for _, i := range transitional {
+			isTrans[i] = true
+		}
+		added := make(map[key]bool, len(vars))
+		for i, v := range vars {
+			if !isTrans[i] {
+				added[key{v.Name, v.GUID}] = true
+			}
+		}
+		kept := vars[:0]
+		for i, v := range vars {
+			if isTrans[i] && added[key{v.Name, v.GUID}] {
+				continue
+			}
+			kept = append(kept, v)
+		}
+		vars = kept
+	}
+	// Bytes after the last record that are not erased flash: a rewrite would
+	// destroy them, so the store refuses to be written.
+	dirty := false
+	for i := off; i < end; i++ {
+		if data[i] != 0xFF {
+			dirty = true
+			break
+		}
+	}
+	return vars, raws, dirty, nil
 }
 
 // parseOneVariable reads a single variable header at off and returns the variable
@@ -486,9 +625,17 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 //	36..40  NameSize
 //	40..44  DataSize
 //	44..60  VendorGuid
-func parseOneVariable(data []byte, off, end uint32, authVars bool) (*Variable, uint32, error) {
+func parseOneVariable(data []byte, off, end uint32, authVars bool) (parsedRecord, error) {
+	pr, err := parseOneVariable0(data, off, end, authVars)
+	if err != nil {
+		return parsedRecord{next: end}, err
+	}
+	return pr, nil
+}
+
+func parseOneVariable0(data []byte, off, end uint32, authVars bool) (parsedRecord, error) {
 	if off+2 > end || binary.LittleEndian.Uint16(data[off:off+2]) != VariableData {
-		return nil, end, errors.New("end of variable region")
+		return parsedRecord{}, errors.New("end of variable region")
 	}
 	// The fields common to both layouts span the first 8 bytes:
 	// StartId(2) State(1) Reserved(1) Attributes(4). Verify that prefix
@@ -498,7 +645,7 @@ func parseOneVariable(data []byte, off, end uint32, authVars bool) (*Variable, u
 	// end of the slice and panic. This guard subsumes the StartId check
 	// above for the body reads.
 	if err := safeio.CheckBounds(int(off), 8, int(end)); err != nil {
-		return nil, end, fmt.Errorf("variable header prefix truncated: %w", err)
+		return parsedRecord{}, fmt.Errorf("variable header prefix truncated: %w", err)
 	}
 	state := data[off+2]
 	attrs := binary.LittleEndian.Uint32(data[off+4:])
@@ -510,7 +657,7 @@ func parseOneVariable(data []byte, off, end uint32, authVars bool) (*Variable, u
 	if authVars {
 		hdrSize = uint32(AuthVarHeaderSize)
 		if off+hdrSize > end {
-			return nil, end, errors.New("auth header truncated")
+			return parsedRecord{}, errors.New("auth header truncated")
 		}
 		nameSize = binary.LittleEndian.Uint32(data[off+36:])
 		dataSize = binary.LittleEndian.Uint32(data[off+40:])
@@ -518,7 +665,7 @@ func parseOneVariable(data []byte, off, end uint32, authVars bool) (*Variable, u
 	} else {
 		hdrSize = uint32(VarHeaderSize)
 		if off+hdrSize > end {
-			return nil, end, errors.New("header truncated")
+			return parsedRecord{}, errors.New("header truncated")
 		}
 		nameSize = binary.LittleEndian.Uint32(data[off+8:])
 		dataSize = binary.LittleEndian.Uint32(data[off+12:])
@@ -549,34 +696,57 @@ func parseOneVariable(data []byte, off, end uint32, authVars bool) (*Variable, u
 	// the [nameOff:nameOff+nameSize] and [dataOff:dataOff+dataSize]
 	// accesses below cannot panic.
 	if err := safeio.CheckBounds(int(nameOff64), int(nameSize), int(end)); err != nil {
-		return nil, end, fmt.Errorf("variable name extends beyond store: %w", err)
+		return parsedRecord{}, fmt.Errorf("variable name extends beyond store: %w", err)
 	}
 	if err := safeio.CheckBounds(int(dataOff64), int(dataSize), int(end)); err != nil {
-		return nil, end, fmt.Errorf("variable data extends beyond store: %w", err)
+		return parsedRecord{}, fmt.Errorf("variable data extends beyond store: %w", err)
 	}
 	if next64 > int64(end) {
-		return nil, end, errors.New("variable extends beyond store")
+		return parsedRecord{}, errors.New("variable extends beyond store")
 	}
 	next := uint32(next64)
 	nameOff := uint32(nameOff64)
 	dataOff := uint32(dataOff64)
 
 	if state != VarAdded {
-		return nil, next, nil // skip deleted/transitional
+		if state != varAddedInTransition {
+			return parsedRecord{next: next}, nil // deleted: legitimately dropped
+		}
+	}
+	// A record the parser cannot interpret is kept byte for byte (raw), so a
+	// rewrite never loses data it did not understand.
+	keepRaw := func() (parsedRecord, error) {
+		return parsedRecord{raw: append([]byte(nil), data[off:next]...), next: next}, nil
 	}
 	name, err := DecodeUTF16LE(data[nameOff : nameOff+nameSize])
 	if err != nil {
-		return nil, next, nil
+		return keepRaw()
 	}
 	// Bound the allocation by the store size: dataSize already passed
 	// CheckBounds against end, so this can only fail if end is itself
 	// nonsensical — in which case we surface an error rather than alloc.
 	payload, err := safeio.MakeBytes(int64(dataSize), int64(end))
 	if err != nil {
-		return nil, next, nil
+		return keepRaw()
 	}
 	copy(payload, data[dataOff:dataOff+dataSize])
-	return &Variable{Name: name, GUID: guid, Attributes: Attributes(attrs), Data: payload}, next, nil
+	v := Variable{Name: name, GUID: guid, Attributes: Attributes(attrs), Data: payload}
+	if authVars {
+		v.MonotonicCount = binary.LittleEndian.Uint64(data[off+8:])
+		copy(v.TimeStamp[:], data[off+16:off+32])
+		v.PubKeyIndex = binary.LittleEndian.Uint32(data[off+32:])
+	}
+	return parsedRecord{v: v, hasVar: true, inTransition: state == varAddedInTransition, next: next}, nil
+}
+
+// parsedRecord is the result of parsing one record: a variable, or raw bytes to
+// keep verbatim, or neither (a deleted record).
+type parsedRecord struct {
+	v            Variable
+	hasVar       bool
+	raw          []byte
+	inTransition bool // state 0x3E: honoured only when no VarAdded copy exists
+	next         uint32
 }
 
 // serializeVars encodes a slice of variables as a contiguous byte sequence.
@@ -590,9 +760,9 @@ func serializeVars(vars []Variable, authVars bool) []byte {
 
 // encodeVariable encodes a single variable to its on-disk binary form.
 // authVars selects the 60-byte AUTHENTICATED_VARIABLE_HEADER layout;
-// MonotonicCount / TimeStamp / PubKeyIndex are written as zeros, which
-// is the same shape OVMF itself writes for non-authenticated SetVariable
-// calls inside an auth-format store.
+// MonotonicCount / TimeStamp / PubKeyIndex are written from the Variable
+// (zeros for a variable never authenticated, which is the shape OVMF itself
+// writes for non-authenticated SetVariable calls inside an auth-format store).
 //
 // On-disk record layout (both flavors):
 //
@@ -618,8 +788,9 @@ func encodeVariable(v Variable, authVars bool) []byte {
 		hdr[2] = VarAdded
 		hdr[3] = 0
 		binary.LittleEndian.PutUint32(hdr[4:], uint32(v.Attributes))
-		// MonotonicCount(8) @ 8, TimeStamp(16) @ 16, PubKeyIndex(4) @ 32
-		// are all left as zero — see comment above.
+		binary.LittleEndian.PutUint64(hdr[8:], v.MonotonicCount)
+		copy(hdr[16:32], v.TimeStamp[:])
+		binary.LittleEndian.PutUint32(hdr[32:], v.PubKeyIndex)
 		binary.LittleEndian.PutUint32(hdr[36:], nameSize)
 		binary.LittleEndian.PutUint32(hdr[40:], dataSize)
 		copy(hdr[44:], v.GUID[:])
