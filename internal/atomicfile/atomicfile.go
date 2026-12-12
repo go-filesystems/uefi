@@ -28,9 +28,9 @@ var (
 // Write replaces path with data: a temp file in the same directory is written,
 // fsynced and renamed over the target, then the directory is fsynced. The mode
 // and, where the caller may set them, the owner and group of an existing file
-// are kept (hard links to it are not: the target gets a new inode); a symlink is followed so the link survives; a
-// read-only target is refused (replacing by rename would bypass its
-// protection).
+// are kept (hard links to it are not: the target gets a new inode); a symlink
+// is followed so the link survives; a read-only target is refused (replacing
+// by rename would bypass its protection).
 func Write(path string, data []byte) error {
 	target, err := evalSymlinks(path)
 	if err != nil {
