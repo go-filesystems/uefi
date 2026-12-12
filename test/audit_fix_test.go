@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	fsuefi "github.com/go-filesystems/uefi"
@@ -244,4 +245,49 @@ func mustOpen(t *testing.T, p string) fsuefi.Store {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func TestAuditRawRecordCeiling(t *testing.T) {
+	odd := auditRecord(0x3F, []byte{'a', 0, 'b'}, []byte{1}, 0, false)
+	p := auditStoreFile(t, fsuefi.EFIVariableGUID, nil, odd, odd, odd, odd)
+	if _, err := fsuefi.OpenLimits(p, fsuefi.Limits{MaxVariables: 2}); err == nil {
+		t.Fatal("4 unparsed records accepted with MaxVariables 2")
+	}
+	if _, err := fsuefi.OpenLimits(p, fsuefi.Limits{MaxVariables: 4}); err != nil {
+		t.Fatalf("4 unparsed records refused with MaxVariables 4: %v", err)
+	}
+}
+
+func TestAuditRewriteFailureModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory replacement semantics differ")
+	}
+	// Store file removed after Open: the path no longer resolves.
+	p := auditStoreFile(t, fsuefi.EFIVariableGUID, nil)
+	s := mustOpen(t, p)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	err := s.WriteFile("X", []byte{1}, 0)
+	if err == nil {
+		t.Fatal("write to a removed store succeeded")
+	}
+	if _, err := s.ReadFile("X"); err == nil {
+		t.Fatal("in-memory view updated although the write failed")
+	}
+	// Unwritable directory: the temp file cannot be created.
+	if os.Geteuid() == 0 {
+		return
+	}
+	p2 := auditStoreFile(t, fsuefi.EFIVariableGUID, nil)
+	s2 := mustOpen(t, p2)
+	dir := filepath.Dir(p2)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	err = s2.WriteFile("X", []byte{1}, 0)
+	if err == nil || !strings.Contains(err.Error(), "create temp") {
+		t.Fatalf("read-only dir: err = %v, want a create-temp error", err)
+	}
 }
