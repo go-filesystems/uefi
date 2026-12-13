@@ -122,7 +122,7 @@ const (
 | `ReadFile(name)` | Returns `Variable.Data` for the variable named `name` |
 | `WriteFile(name, data, _)` | Creates or replaces the variable; `perm` is ignored |
 | `DeleteFile(name)` | Deletes the variable |
-| `ListDir("/")` | Returns all variables as dir entries. A name holding `/`, `\`, a control character (NUL included) or equal to `.` or `..` is returned percent-escaped (`a/b` → `a%2Fb`, `%` → `%25` in such a name), so a listed name is one path component; `ReadFile`, `Stat`, `DeleteFile` and `Rename` accept the escaped form, `WriteFile` and `Rename` refuse such a name as the new one |
+| `ListDir("/")` | Returns all variables as dir entries. A name holding `/`, `\`, a control character (NUL included) or equal to `.` or `..` is returned percent-escaped (`a/b` → `a%2Fb`, `%` → `%25` in such a name, and in any name where `%` is followed by two hex digits, so `a%2Fb` lists as `a%252Fb` and the mapping never merges two variables), so a listed name is one path component; `ReadFile`, `Stat`, `DeleteFile` and `Rename` accept the escaped form, `WriteFile` and `Rename` refuse such a name as the new one |
 | `Stat(name)` | Returns `Size = len(Variable.Data)`, mode `0600` |
 | `Rename(old, new)` | Copies variable data to `new`, then deletes `old` |
 | `MkDir`, `DeleteDir`, `ReadLink` | Return "not supported" error |

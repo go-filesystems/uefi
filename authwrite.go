@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"time"
 
 	"github.com/go-authn/cms"
@@ -254,6 +255,17 @@ func ParseAuthentication2(b []byte) (Authentication2, error) {
 	return a, nil
 }
 
+// efiTimeLess reports whether the marshalled EFI_TIME a is earlier than b,
+// comparing Year (little-endian), Month, Day, Hour, Minute, Second in that
+// order.
+func efiTimeLess(a, b [16]byte) bool {
+	ya, yb := binary.LittleEndian.Uint16(a[0:2]), binary.LittleEndian.Uint16(b[0:2])
+	if ya != yb {
+		return ya < yb
+	}
+	return bytes.Compare(a[2:7], b[2:7]) < 0
+}
+
 // WriteAuthenticatedVariable performs a time-based authenticated write of a
 // Secure Boot variable into store. It builds the EFI_VARIABLE_AUTHENTICATION_2
 // descriptor and signs the time-to-be-signed payload with signer (refusing a
@@ -288,13 +300,28 @@ func WriteAuthenticatedVariable(s VariableStore, name string, guid GUID, attrs A
 	// refused; use BuildAuthentication2 for the bytes a SetVariable() takes.
 	stored := data
 	storedAttrs := attrs
+	var oldTS [16]byte
+	haveOld := false
 	if attrs&AttrAppendWrite != 0 {
 		// EFI_VARIABLE_APPEND_WRITE appends to an existing value and is not
 		// itself a stored attribute (edk2 skips the replay compare for it,
 		// AuthService.c VerifyTimeBasedPayload, and records the new TimeStamp).
 		storedAttrs &^= AttrAppendWrite
-		if old, err := s.Get(name, guid); err == nil {
+		old, err := s.Get(name, guid)
+		switch {
+		case err == nil:
+			// edk2 Variable.c refuses an append whose attributes differ from
+			// the stored variable's (EFI_INVALID_PARAMETER).
+			if old.Attributes != storedAttrs {
+				return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: append with attributes %#x differs from the stored %#x: %w", name, uint32(storedAttrs), uint32(old.Attributes), fs.ErrInvalid)
+			}
 			stored = append(append([]byte(nil), old.Data...), data...)
+			oldTS = old.TimeStamp
+			haveOld = true
+		case errors.Is(err, fs.ErrNotExist):
+			// Nothing to append to: the data becomes the value.
+		default:
+			return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: reading the value to append to: %w", name, err)
 		}
 	}
 
@@ -306,8 +333,12 @@ func WriteAuthenticatedVariable(s VariableStore, name string, guid GUID, attrs A
 	}
 	// The header TimeStamp is the descriptor's (UEFI 2.10 §8.2.2): the next
 	// time-based write is checked against it. Ignored by a non-authenticated
-	// store, which has no such field.
+	// store, which has no such field. An append never moves it backwards: edk2
+	// Variable.c keeps the later of the stored and the new time.
 	copy(v.TimeStamp[:], ts.Marshal())
+	if haveOld && efiTimeLess(v.TimeStamp, oldTS) {
+		v.TimeStamp = oldTS
+	}
 	if err := s.Set(v); err != nil {
 		return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: %w", name, err)
 	}

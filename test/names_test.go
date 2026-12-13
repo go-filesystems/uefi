@@ -109,13 +109,42 @@ func TestRenameResolvesEscapedName(t *testing.T) {
 	}
 }
 
-// A variable literally named like another's escaped form wins: the exact name
-// is looked up before the escaped one.
-func TestExactNameWinsOverEscapedForm(t *testing.T) {
-	s := namesStore(t, "a/b", "a%2Fb")
-	d, err := s.ReadFile("a%2Fb")
-	if err != nil || string(d) != "a%2Fb" {
-		t.Fatalf("ReadFile(a%%2Fb) = %q, %v; want the literal variable", d, err)
+// The escaping is injective: "a/b" and a variable literally named "a%2Fb" list
+// under different names, and each can be read, renamed and deleted.
+func TestEscapingNeverLosesAVariable(t *testing.T) {
+	s := namesStore(t, "a/b", "a%2Fb", "100%", "5%zz")
+	ents, err := s.ListDir("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, e := range ents {
+		if seen[e.Name()] {
+			t.Fatalf("two variables listed as %q", e.Name())
+		}
+		seen[e.Name()] = true
+	}
+	for listed, want := range map[string]string{"a%2Fb": "a/b", "a%252Fb": "a%2Fb", "100%": "100%", "5%zz": "5%zz"} {
+		d, err := s.ReadFile(listed)
+		if err != nil || string(d) != want {
+			t.Fatalf("ReadFile(%q) = %q, %v; want %q", listed, d, err, want)
+		}
+	}
+	if err := s.Rename("a%252Fb", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.ReadFile("a%2Fb"); err != nil || string(d) != "a/b" {
+		t.Fatalf("renaming the literal variable disturbed a/b: %q, %v", d, err)
+	}
+	if err := s.DeleteFile("a%2Fb"); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.ReadFile("c"); err != nil || string(d) != "a%2Fb" {
+		t.Fatalf("deleting a/b disturbed the renamed variable: %q, %v", d, err)
+	}
+	// A name ListDir would not hand back as itself cannot be written.
+	if err := s.WriteFile("x%2Fy", []byte{1}, 0o600); !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("WriteFile(x%%2Fy) err = %v, want ErrInvalid", err)
 	}
 }
 

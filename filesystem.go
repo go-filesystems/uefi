@@ -52,14 +52,19 @@ func unsafeName(name string) bool {
 // encodes the bytes that make it unsafe (and "%" itself, so that the escaped
 // form is unambiguous). The name "." becomes "%2E" and ".." becomes "%2E%2E".
 func escapeName(name string) string {
-	if !unsafeName(name) {
-		return name
-	}
+	unsafe := unsafeName(name)
 	const hex = "0123456789ABCDEF"
 	out := make([]byte, 0, len(name)+8)
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '%' || (c == '.' && (name == "." || name == "..")) {
+		// A "%" is escaped in an unsafe name, and in a safe one when it is
+		// followed by two hex digits: otherwise "a/b" (escaped "a%2Fb") and a
+		// literal "a%2Fb" would list under one name and one would be lost.
+		esc := c == '%' && (unsafe || (i+2 < len(name) && isHex(name[i+1]) && isHex(name[i+2])))
+		if unsafe && (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || (c == '.' && (name == "." || name == ".."))) {
+			esc = true
+		}
+		if esc {
 			out = append(out, '%', hex[c>>4], hex[c&15])
 			continue
 		}
@@ -74,22 +79,21 @@ func escapeName(name string) string {
 // not-found error names what was asked.
 func (s *store) resolveName(path string) string {
 	for _, v := range s.vars {
-		if v.GUID == DefaultNamespaceGUID && v.Name == path {
-			return path
-		}
-	}
-	for _, v := range s.vars {
-		if v.GUID == DefaultNamespaceGUID && unsafeName(v.Name) && escapeName(v.Name) == path {
+		if v.GUID == DefaultNamespaceGUID && escapeName(v.Name) == path {
 			return v.Name
 		}
 	}
 	return path
 }
 
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f'
+}
+
 // checkWritableName refuses a name that ListDir could not hand back as itself.
 func checkWritableName(op, name string) error {
-	if unsafeName(name) {
-		return fmt.Errorf("uefi: %s %q: name holds a path separator, control character or is a dot name: %w", op, name, fs.ErrInvalid)
+	if escapeName(name) != name {
+		return fmt.Errorf("uefi: %s %q: name holds a path separator, control character, is a dot name or holds a %%XX sequence: %w", op, name, fs.ErrInvalid)
 	}
 	return nil
 }
