@@ -8,21 +8,33 @@ import (
 	"testing"
 )
 
-func TestOwnerOfOriginalIsRequested(t *testing.T) {
+type chownSpy struct {
+	file
+	uid, gid int
+	called   bool
+}
+
+func (c *chownSpy) Chown(uid, gid int) error {
+	c.uid, c.gid, c.called = uid, gid, true
+	return nil
+}
+
+func TestOwnerOfOriginalIsRequestedOnTheOpenHandle(t *testing.T) {
 	p := setup(t)
 	st, _ := os.Stat(p)
 	want := st.Sys().(*syscall.Stat_t)
-	var gotUID, gotGID = -1, -1
-	old := chown
-	defer func() { chown = old }()
-	chown = func(name string, uid, gid int) error {
-		gotUID, gotGID = uid, gid
-		return nil
+	spy := &chownSpy{}
+	old := createTemp
+	defer func() { createTemp = old }()
+	createTemp = func(dir, pat string) (file, error) {
+		f, err := os.CreateTemp(dir, pat)
+		spy.file = f
+		return spy, err
 	}
 	if err := Write(p, []byte("new")); err != nil {
 		t.Fatal(err)
 	}
-	if gotUID != int(want.Uid) || gotGID != int(want.Gid) {
-		t.Fatalf("chown(%d,%d), want (%d,%d)", gotUID, gotGID, want.Uid, want.Gid)
+	if !spy.called || spy.uid != int(want.Uid) || spy.gid != int(want.Gid) {
+		t.Fatalf("Chown(%d,%d) called=%v, want (%d,%d)", spy.uid, spy.gid, spy.called, want.Uid, want.Gid)
 	}
 }

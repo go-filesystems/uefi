@@ -15,6 +15,7 @@ type file interface {
 	Name() string
 	Write([]byte) (int, error)
 	Chmod(os.FileMode) error
+	Chown(uid, gid int) error
 	Sync() error
 	Close() error
 }
@@ -23,6 +24,7 @@ var (
 	evalSymlinks = filepath.EvalSymlinks
 	createTemp   = func(dir, pattern string) (file, error) { return os.CreateTemp(dir, pattern) }
 	rename       = os.Rename
+	stat         = os.Stat
 )
 
 // Write replaces path with data: a temp file in the same directory is written,
@@ -36,7 +38,7 @@ func Write(path string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("uefi: resolve %s: %w", path, err)
 	}
-	st, err := os.Stat(target)
+	st, err := stat(target)
 	if err != nil {
 		return fmt.Errorf("uefi: stat %s: %w", path, err)
 	}
@@ -61,7 +63,7 @@ func Write(path string, data []byte) error {
 	if err := f.Chmod(mode); err != nil {
 		return fail(fmt.Errorf("uefi: chmod temp: %w", err))
 	}
-	keepOwner(tmp, st)
+	keepOwner(f, st)
 	if err := f.Sync(); err != nil {
 		return fail(fmt.Errorf("uefi: fsync temp: %w", err))
 	}

@@ -4,4 +4,4 @@ package atomicfile
 
 import "io/fs"
 
-func keepOwner(string, fs.FileInfo) {}
+func keepOwner(file, fs.FileInfo) {}
