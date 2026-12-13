@@ -23,7 +23,7 @@ Targets the non-authenticated NvVar store (`OVMF_VARS.fd`, `QEMU_VARS.fd`). Typi
 | Boot variables | ✅ | `BootOrder` / `Boot####` / `BootNext` / `Timeout` semantic layer with `EFI_LOAD_OPTION` + device-path parse/marshal |
 | Secure Boot enrolment | ✅ | `EnrollSecureBootKeys` (PK/KEK/db) over `EFI_SIGNATURE_LIST` |
 | Format a fresh store | ✅ | `Format` (raw non-auth layout) / `FormatOVMF` (FV-wrapped + auth layout real QEMU OVMF prebuilts use, x86_64 or aarch64) |
-| Authenticated (time-based) writes | ✅ | `WriteAuthenticatedVariable` builds + RSA/PKCS#7-signs (through [go-authn/cms](https://github.com/go-authn/cms)) an `EFI_VARIABLE_AUTHENTICATION_2` descriptor via `AuthSigner`; the store itself does not verify the signature — that's firmware's job at runtime. The stored Data is the payload alone (the descriptor is not part of the value, as in edk2 `AuthService.c`); `AttrAppendWrite` appends to the existing value |
+| Authenticated (time-based) writes | ✅ | `WriteAuthenticatedVariable` builds + RSA/PKCS#7-signs (through [go-authn/cms](https://github.com/go-authn/cms)) an `EFI_VARIABLE_AUTHENTICATION_2` descriptor via `AuthSigner`; the store itself does not verify the signature — that's firmware's job at runtime. The stored Data is the payload alone (the descriptor is not part of the value, as in edk2 `AuthService.c`); `AttrAppendWrite` appends to the existing value, dropping signatures already present when the target is `db`, `dbx`, `dbt` or `KEK` (edk2 `FilterSignatureList`, `AuthService.c:1117-1237`; a malformed list is refused); an empty write without `AttrAppendWrite` deletes the variable (`AuthService.c:2215-2218`, `Variable.c:1999-2010`) |
 
 ## Module
 
@@ -120,7 +120,7 @@ const (
 | filesystem.Filesystem method | Behaviour |
 |---|---|
 | `ReadFile(name)` | Returns `Variable.Data` for the variable named `name` |
-| `WriteFile(name, data, _)` | Creates or replaces the variable; `perm` is ignored |
+| `WriteFile(name, data, _)` | Creates or replaces the variable; `perm` is ignored. A name `ListDir` escaped overwrites the variable it stands for; a new unsafe name is refused |
 | `DeleteFile(name)` | Deletes the variable |
 | `ListDir("/")` | Returns all variables as dir entries. A name holding `/`, `\`, a control character (NUL included) or equal to `.` or `..` is returned percent-escaped (`a/b` → `a%2Fb`, `%` → `%25` in such a name, and in any name where `%` is followed by two hex digits, so `a%2Fb` lists as `a%252Fb` and the mapping never merges two variables), so a listed name is one path component; `ReadFile`, `Stat`, `DeleteFile` and `Rename` accept the escaped form, `WriteFile` and `Rename` refuse such a name as the new one |
 | `Stat(name)` | Returns `Size = len(Variable.Data)`, mode `0600` |

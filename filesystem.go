@@ -74,9 +74,11 @@ func escapeName(name string) string {
 }
 
 // resolveName maps the name a consumer got from ListDir back to the variable
-// name in the store: an exact match wins, then the escaped form of a name that
-// was unsafe. It returns path itself when nothing matches, so the caller's
-// not-found error names what was asked.
+// name in the store: the first variable of DefaultNamespaceGUID whose
+// escapeName form equals path. escapeName is injective, so at most one name
+// matches, and a literal "a%2Fb" (listed as "a%252Fb") never collides with
+// "a/b" (listed as "a%2Fb"). It returns path itself when nothing matches, so
+// the caller's not-found error names what was asked.
 func (s *store) resolveName(path string) string {
 	for _, v := range s.vars {
 		if v.GUID == DefaultNamespaceGUID && escapeName(v.Name) == path {
@@ -112,13 +114,18 @@ func (s *store) ReadFile(path string) ([]byte, error) {
 }
 
 // WriteFile creates or replaces the UEFI variable whose name equals path.
-// perm is ignored (UEFI variables carry their own attribute flags).
+// perm is ignored (UEFI variables carry their own attribute flags). A name
+// that ListDir escaped replaces the variable it stands for, like ReadFile; a
+// new name must be one ListDir would hand back unchanged.
 func (s *store) WriteFile(path string, data []byte, _ os.FileMode) error {
-	if err := checkWritableName("WriteFile", path); err != nil {
-		return err
+	name := s.resolveName(path)
+	if name == path {
+		if err := checkWritableName("WriteFile", path); err != nil {
+			return err
+		}
 	}
 	return s.Set(Variable{
-		Name:       path,
+		Name:       name,
 		GUID:       DefaultNamespaceGUID,
 		Attributes: AttrNonVolatile | AttrBootServiceAccess | AttrRuntimeAccess,
 		Data:       data,

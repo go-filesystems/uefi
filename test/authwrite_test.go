@@ -266,7 +266,7 @@ func TestWriteAuthenticatedVariable(t *testing.T) {
 func TestWriteAuthenticatedVariableAppendRules(t *testing.T) {
 	signer := makeTestSigner(t)
 	s, _ := openStoreWith(t, 64*1024)
-	guid := fsuefi.EFIImageSecurityDatabaseGUID
+	guid := fsuefi.EFIVariableGUID // not db's GUID: the payload is not a signature list
 	attrs := fsuefi.AttrNonVolatile | fsuefi.AttrBootServiceAccess | fsuefi.AttrRuntimeAccess
 	late := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 	early := fsuefi.EFITimeFromGoTime(time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC))
@@ -330,7 +330,7 @@ func TestWriteAuthenticatedVariableAppendPropagatesReadError(t *testing.T) {
 func TestWriteAuthenticatedVariableAppend(t *testing.T) {
 	signer := makeTestSigner(t)
 	s, _ := openStoreWith(t, 64*1024)
-	guid := fsuefi.EFIImageSecurityDatabaseGUID
+	guid := fsuefi.EFIVariableGUID // not db's GUID: the payload is not a signature list
 	attrs := fsuefi.AttrNonVolatile | fsuefi.AttrBootServiceAccess | fsuefi.AttrRuntimeAccess
 	first := []byte("first-")
 	second := []byte("second")

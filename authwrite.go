@@ -298,6 +298,17 @@ func WriteAuthenticatedVariable(s VariableStore, name string, guid GUID, attrs A
 	// descriptor's TimeStamp in the header. So the stored Data is data alone.
 	// The descriptor is still built above, so a signer that cannot sign is
 	// refused; use BuildAuthentication2 for the bytes a SetVariable() takes.
+	if len(data) == 0 && attrs&AttrAppendWrite == 0 {
+		// A zero-size payload without APPEND_WRITE deletes the variable: edk2
+		// AuthService.c:2215-2218 skips the signature check for it and
+		// Variable.c UpdateVariable treats DataSize == 0 as a delete (an absent
+		// variable is EFI_NOT_FOUND, Variable.c:2008-2010; an append of nothing
+		// is a no-op, Variable.c:1999-2002).
+		if err := s.Delete(name, guid); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: %w", name, err)
+		}
+		return nil
+	}
 	stored := data
 	storedAttrs := attrs
 	var oldTS [16]byte
@@ -315,7 +326,14 @@ func WriteAuthenticatedVariable(s VariableStore, name string, guid GUID, attrs A
 			if old.Attributes != storedAttrs {
 				return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: append with attributes %#x differs from the stored %#x: %w", name, uint32(storedAttrs), uint32(old.Attributes), fs.ErrInvalid)
 			}
-			stored = append(append([]byte(nil), old.Data...), data...)
+			add := data
+			if filtersOnAppend(name, guid) {
+				// edk2 AuthService.c:291-313 drops signatures already stored.
+				if add, err = filterSignatureList(old.Data, data); err != nil {
+					return fmt.Errorf("uefi: WriteAuthenticatedVariable %q: %w", name, err)
+				}
+			}
+			stored = append(append([]byte(nil), old.Data...), add...)
 			oldTS = old.TimeStamp
 			haveOld = true
 		case errors.Is(err, fs.ErrNotExist):
