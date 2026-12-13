@@ -464,6 +464,7 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 	end := uint32(end64)
 	var transitional []int // indexes into vars of in-delete-transition records
 	off := storeOff + uint32(StoreHeaderSize)
+	regionRoom := 0
 	// Grow the slice as records are found. The region's capacity (a record is at
 	// least VarHeaderSize bytes) is an upper bound the file size sets, not what
 	// the store holds: sizing to it allocated about 6 MiB of Variables for a
@@ -472,6 +473,7 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 		if room > maxVars {
 			room = maxVars
 		}
+		regionRoom = room
 		if room > initialVarCap {
 			room = initialVarCap
 		}
@@ -518,6 +520,14 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 			// 32-byte record costs ~500 bytes while it is parsed.
 			if len(vars) >= maxVars {
 				return nil, nil, false, fmt.Errorf("store holds more than %d variables: %w", maxVars, safeio.ErrTooLarge)
+			}
+			if len(vars) == cap(vars) && len(vars) >= initialVarCap {
+				// More records than the lazy start: jump to the region's bound
+				// once, rather than doubling through it (which copies and
+				// allocates about twice the final size).
+				grown := make([]Variable, len(vars), max(regionRoom, len(vars)+1))
+				copy(grown, vars)
+				vars = grown
 			}
 			vars = append(vars, rec.v)
 			if rec.inTransition {
