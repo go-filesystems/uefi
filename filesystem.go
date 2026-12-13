@@ -32,10 +32,77 @@ var DefaultNamespaceGUID = GUID{
 	0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
 }
 
+// unsafeName reports whether a variable name cannot be handed to a consumer as
+// a file name: a store written by someone else may hold "/", "\", a control
+// character (NUL included) or the names "." and "..", and a consumer that joins
+// a listed name to a host path would be led outside its target directory.
+func unsafeName(name string) bool {
+	if name == "." || name == ".." {
+		return true
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+// escapeName returns name unchanged when it is safe, and otherwise percent-
+// encodes the bytes that make it unsafe (and "%" itself, so that the escaped
+// form is unambiguous). The name "." becomes "%2E" and ".." becomes "%2E%2E".
+func escapeName(name string) string {
+	unsafe := unsafeName(name)
+	const hex = "0123456789ABCDEF"
+	out := make([]byte, 0, len(name)+8)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		// A "%" is escaped in an unsafe name, and in a safe one when it is
+		// followed by two hex digits: otherwise "a/b" (escaped "a%2Fb") and a
+		// literal "a%2Fb" would list under one name and one would be lost.
+		esc := c == '%' && (unsafe || (i+2 < len(name) && isHex(name[i+1]) && isHex(name[i+2])))
+		if unsafe && (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || (c == '.' && (name == "." || name == ".."))) {
+			esc = true
+		}
+		if esc {
+			out = append(out, '%', hex[c>>4], hex[c&15])
+			continue
+		}
+		out = append(out, c)
+	}
+	return string(out)
+}
+
+// resolveName maps the name a consumer got from ListDir back to the variable
+// name in the store: an exact match wins, then the escaped form of a name that
+// was unsafe. It returns path itself when nothing matches, so the caller's
+// not-found error names what was asked.
+func (s *store) resolveName(path string) string {
+	for _, v := range s.vars {
+		if v.GUID == DefaultNamespaceGUID && escapeName(v.Name) == path {
+			return v.Name
+		}
+	}
+	return path
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f'
+}
+
+// checkWritableName refuses a name that ListDir could not hand back as itself.
+func checkWritableName(op, name string) error {
+	if escapeName(name) != name {
+		return fmt.Errorf("uefi: %s %q: name holds a path separator, control character, is a dot name or holds a %%XX sequence: %w", op, name, fs.ErrInvalid)
+	}
+	return nil
+}
+
 // ReadFile returns the data of the UEFI variable whose name equals path.
-// The DefaultNamespaceGUID is used as namespace.
+// The DefaultNamespaceGUID is used as namespace. A name that ListDir escaped
+// (see ListDir) is accepted in its escaped form.
 func (s *store) ReadFile(path string) ([]byte, error) {
-	v, err := s.Get(path, DefaultNamespaceGUID)
+	v, err := s.Get(s.resolveName(path), DefaultNamespaceGUID)
 	if err != nil {
 		return nil, fmt.Errorf("uefi: ReadFile %q: %w", path, err)
 	}
@@ -47,6 +114,9 @@ func (s *store) ReadFile(path string) ([]byte, error) {
 // WriteFile creates or replaces the UEFI variable whose name equals path.
 // perm is ignored (UEFI variables carry their own attribute flags).
 func (s *store) WriteFile(path string, data []byte, _ os.FileMode) error {
+	if err := checkWritableName("WriteFile", path); err != nil {
+		return err
+	}
 	return s.Set(Variable{
 		Name:       path,
 		GUID:       DefaultNamespaceGUID,
@@ -57,11 +127,13 @@ func (s *store) WriteFile(path string, data []byte, _ os.FileMode) error {
 
 // DeleteFile removes the UEFI variable whose name equals path.
 func (s *store) DeleteFile(path string) error {
-	return s.Delete(path, DefaultNamespaceGUID)
+	return s.Delete(s.resolveName(path), DefaultNamespaceGUID)
 }
 
 // ListDir lists all variables when path is "/" or "", and returns an error
-// for any other path (UEFI variables have no directory hierarchy).
+// for any other path (UEFI variables have no directory hierarchy). A name that
+// holds "/", "\", a control character or is "." or ".." is returned
+// percent-escaped, so a listed name is always a single path component.
 func (s *store) ListDir(path string) ([]filesystem.DirEntry, error) {
 	if path != "/" && path != "" {
 		// A flat namespace has exactly one directory. Anything else is a
@@ -71,14 +143,14 @@ func (s *store) ListDir(path string) ([]filesystem.DirEntry, error) {
 	vars := s.List()
 	entries := make([]filesystem.DirEntry, len(vars))
 	for i, v := range vars {
-		entries[i] = filesystem.NewDirEntry(0, v.Name, 8) // DT_REG = 8
+		entries[i] = filesystem.NewDirEntry(0, escapeName(v.Name), 8) // DT_REG = 8
 	}
 	return entries, nil
 }
 
 // Stat returns the size of the UEFI variable whose name equals path.
 func (s *store) Stat(path string) (filesystem.Stat, error) {
-	v, err := s.Get(path, DefaultNamespaceGUID)
+	v, err := s.Get(s.resolveName(path), DefaultNamespaceGUID)
 	if err != nil {
 		return nil, fmt.Errorf("uefi: Stat %q: %w", path, err)
 	}
@@ -105,16 +177,20 @@ func (s *store) DeleteDir(_ string) error {
 // for UEFI variables, so both paths must refer to variables in the flat
 // namespace (DefaultNamespaceGUID).
 func (s *store) Rename(oldPath, newPath string) error {
-	v, err := s.Get(oldPath, DefaultNamespaceGUID)
+	oldName := s.resolveName(oldPath)
+	v, err := s.Get(oldName, DefaultNamespaceGUID)
 	if err != nil {
 		return fmt.Errorf("uefi: Rename %q: %w", oldPath, err)
 	}
-	if oldPath == newPath {
+	if oldName == newPath || oldPath == newPath {
 		return nil // renaming onto itself must not delete the variable
+	}
+	if err := checkWritableName("Rename", newPath); err != nil {
+		return err
 	}
 	v.Name = newPath
 	if err := s.Set(v); err != nil {
 		return fmt.Errorf("uefi: Rename %q → %q: %w", oldPath, newPath, err)
 	}
-	return s.Delete(oldPath, DefaultNamespaceGUID)
+	return s.Delete(oldName, DefaultNamespaceGUID)
 }

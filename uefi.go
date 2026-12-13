@@ -445,6 +445,9 @@ func buildStore(orig []byte, storeOff, storeSize uint32, payload []byte) ([]byte
 	return buf, nil
 }
 
+// initialVarCap bounds the first allocation of the variable slice.
+const initialVarCap = 64
+
 // parseVariables walks the variable region of the NvVar store from
 // storeOff..storeOff+storeSize and returns every VarAdded record.
 // authVars selects the 60-byte AUTHENTICATED_VARIABLE_HEADER layout
@@ -461,12 +464,18 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 	end := uint32(end64)
 	var transitional []int // indexes into vars of in-delete-transition records
 	off := storeOff + uint32(StoreHeaderSize)
-	// Size the slice once from what the region can hold (a record is at least
-	// VarHeaderSize bytes) instead of growing it by doubling, which would copy
-	// a Variable-sized backing array about twice over.
+	regionRoom := 0
+	// Grow the slice as records are found. The region's capacity (a record is at
+	// least VarHeaderSize bytes) is an upper bound the file size sets, not what
+	// the store holds: sizing to it allocated about 6 MiB of Variables for a
+	// mostly empty store at the default ceilings.
 	if room := int((end - off) / uint32(VarHeaderSize)); end > off {
 		if room > maxVars {
 			room = maxVars
+		}
+		regionRoom = room
+		if room > initialVarCap {
+			room = initialVarCap
 		}
 		vars = make([]Variable, 0, room)
 	}
@@ -511,6 +520,14 @@ func parseVariables(data []byte, storeOff, storeSize uint32, authVars bool, maxV
 			// 32-byte record costs ~500 bytes while it is parsed.
 			if len(vars) >= maxVars {
 				return nil, nil, false, fmt.Errorf("store holds more than %d variables: %w", maxVars, safeio.ErrTooLarge)
+			}
+			if len(vars) == cap(vars) && len(vars) >= initialVarCap {
+				// More records than the lazy start: jump to the region's bound
+				// once, rather than doubling through it (which copies and
+				// allocates about twice the final size).
+				grown := make([]Variable, len(vars), max(regionRoom, len(vars)+1))
+				copy(grown, vars)
+				vars = grown
 			}
 			vars = append(vars, rec.v)
 			if rec.inTransition {

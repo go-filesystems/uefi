@@ -132,6 +132,28 @@ func TestStatFailure(t *testing.T) {
 	}
 }
 
+// A usable FileInfo comes back WITH the error: only the guard stops the write,
+// so removing it shows as a wrong result, not as a nil dereference.
+func TestStatErrorWithUsableInfoStillRefuses(t *testing.T) {
+	p := setup(t)
+	old := stat
+	defer func() { stat = old }()
+	stat = func(name string) (fs.FileInfo, error) {
+		st, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st, errBoom
+	}
+	err := Write(p, []byte("new"))
+	if !errors.Is(err, errBoom) || !strings.Contains(err.Error(), "stat") {
+		t.Fatalf("err = %v, want a stat failure", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "old" {
+		t.Fatalf("store = %q, want old", b)
+	}
+}
+
 func TestSuccessKeepsMode(t *testing.T) {
 	p := setup(t)
 	if err := Write(p, []byte("new")); err != nil {

@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
+	"errors"
+	"io/fs"
 	"math/big"
 	"testing"
 	"time"
@@ -252,17 +254,106 @@ func TestWriteAuthenticatedVariable(t *testing.T) {
 		t.Fatalf("header TimeStamp = %x, want the signed %x", v.TimeStamp, ts.Marshal())
 	}
 
-	// The stored data must be [descriptor || data]; the descriptor must parse
-	// and the trailing bytes must equal the original signature list.
-	parsed, err := fsuefi.ParseAuthentication2(v.Data)
+	// edk2 AuthService.c stores Payload = Data + AUTHINFO2_SIZE: the value is
+	// the signature list alone, the descriptor is not part of it.
+	if !bytes.Equal(v.Data, data) {
+		t.Fatalf("stored data is not the bare signature list (%d bytes, want %d)", len(v.Data), len(data))
+	}
+}
+
+// An append with an earlier descriptor time keeps the later stored time (edk2
+// Variable.c), and an append whose attributes differ is refused.
+func TestWriteAuthenticatedVariableAppendRules(t *testing.T) {
+	signer := makeTestSigner(t)
+	s, _ := openStoreWith(t, 64*1024)
+	guid := fsuefi.EFIImageSecurityDatabaseGUID
+	attrs := fsuefi.AttrNonVolatile | fsuefi.AttrBootServiceAccess | fsuefi.AttrRuntimeAccess
+	late := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	early := fsuefi.EFITimeFromGoTime(time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC))
+	sameYearEarlier := fsuefi.EFITimeFromGoTime(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+	if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs, []byte("a"), late, signer); err != nil {
+		t.Fatal(err)
+	}
+	for _, ts := range []fsuefi.EFITime{early, sameYearEarlier} {
+		if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs|fsuefi.AttrAppendWrite, []byte("b"), ts, signer); err != nil {
+			t.Fatal(err)
+		}
+		v, _ := s.Get("db", guid)
+		if !bytes.Equal(v.TimeStamp[:], late.Marshal()) {
+			t.Fatalf("TimeStamp = %x went backwards from %x", v.TimeStamp, late.Marshal())
+		}
+	}
+	// A later one moves forward.
+	later := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC))
+	if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs|fsuefi.AttrAppendWrite, []byte("c"), later, signer); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.Get("db", guid); !bytes.Equal(v.TimeStamp[:], later.Marshal()) || string(v.Data) != "abbc" {
+		t.Fatalf("got %q at %x", v.Data, v.TimeStamp)
+	}
+	// Different attributes: refused, value untouched.
+	err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, fsuefi.AttrBootServiceAccess|fsuefi.AttrRuntimeAccess|fsuefi.AttrAppendWrite, []byte("d"), later, signer)
+	if !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("append with other attributes err = %v, want ErrInvalid", err)
+	}
+	if v, _ := s.Get("db", guid); string(v.Data) != "abbc" {
+		t.Fatalf("refused append changed the value: %q", v.Data)
+	}
+}
+
+// failingGet is a store whose Get fails with an error that is not "not found".
+type failingGet struct{ fsuefi.VariableStore }
+
+func (failingGet) Get(string, fsuefi.GUID) (fsuefi.Variable, error) {
+	return fsuefi.Variable{}, errors.New("disk on fire")
+}
+
+// Only "not found" means there is nothing to append to; any other read error
+// must not turn into an overwrite.
+func TestWriteAuthenticatedVariableAppendPropagatesReadError(t *testing.T) {
+	signer := makeTestSigner(t)
+	s, _ := openStoreWith(t, 64*1024)
+	guid := fsuefi.EFIImageSecurityDatabaseGUID
+	attrs := fsuefi.AttrNonVolatile | fsuefi.AttrBootServiceAccess | fsuefi.AttrRuntimeAccess | fsuefi.AttrAppendWrite
+	ts := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	if err := fsuefi.WriteAuthenticatedVariable(failingGet{s}, "db", guid, attrs, []byte("x"), ts, signer); err == nil {
+		t.Fatal("a failing Get was treated as an absent variable")
+	}
+	if _, err := s.Get("db", guid); err == nil {
+		t.Fatal("the variable was written despite the read error")
+	}
+}
+
+// TestWriteAuthenticatedVariableAppend checks EFI_VARIABLE_APPEND_WRITE: the
+// data is appended to the existing value, the attribute is not stored, and the
+// header TimeStamp is the new descriptor's.
+func TestWriteAuthenticatedVariableAppend(t *testing.T) {
+	signer := makeTestSigner(t)
+	s, _ := openStoreWith(t, 64*1024)
+	guid := fsuefi.EFIImageSecurityDatabaseGUID
+	attrs := fsuefi.AttrNonVolatile | fsuefi.AttrBootServiceAccess | fsuefi.AttrRuntimeAccess
+	first := []byte("first-")
+	second := []byte("second")
+	ts1 := fsuefi.EFITimeFromGoTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	ts2 := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+
+	if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs, first, ts1, signer); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs|fsuefi.AttrAppendWrite, second, ts2, signer); err != nil {
+		t.Fatalf("append write: %v", err)
+	}
+	v, err := s.Get("db", guid)
 	if err != nil {
-		t.Fatalf("ParseAuthentication2 on stored data: %v", err)
+		t.Fatal(err)
 	}
-	if parsed.CertType != fsuefi.EFICertTypePKCS7GUID {
-		t.Fatalf("stored cert type mismatch: %v", parsed.CertType)
+	if string(v.Data) != "first-second" {
+		t.Fatalf("data = %q, want the two writes appended", v.Data)
 	}
-	descLen := 16 + binary.LittleEndian.Uint32(v.Data[16:])
-	if !bytes.Equal(v.Data[descLen:], data) {
-		t.Fatal("stored data tail does not match original signature list")
+	if v.Attributes&fsuefi.AttrAppendWrite != 0 {
+		t.Fatal("APPEND_WRITE must not be a stored attribute")
+	}
+	if !bytes.Equal(v.TimeStamp[:], ts2.Marshal()) {
+		t.Fatalf("TimeStamp = %x, want the appending descriptor's %x", v.TimeStamp, ts2.Marshal())
 	}
 }
