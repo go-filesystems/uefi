@@ -252,17 +252,43 @@ func TestWriteAuthenticatedVariable(t *testing.T) {
 		t.Fatalf("header TimeStamp = %x, want the signed %x", v.TimeStamp, ts.Marshal())
 	}
 
-	// The stored data must be [descriptor || data]; the descriptor must parse
-	// and the trailing bytes must equal the original signature list.
-	parsed, err := fsuefi.ParseAuthentication2(v.Data)
+	// edk2 AuthService.c stores Payload = Data + AUTHINFO2_SIZE: the value is
+	// the signature list alone, the descriptor is not part of it.
+	if !bytes.Equal(v.Data, data) {
+		t.Fatalf("stored data is not the bare signature list (%d bytes, want %d)", len(v.Data), len(data))
+	}
+}
+
+// TestWriteAuthenticatedVariableAppend checks EFI_VARIABLE_APPEND_WRITE: the
+// data is appended to the existing value, the attribute is not stored, and the
+// header TimeStamp is the new descriptor's.
+func TestWriteAuthenticatedVariableAppend(t *testing.T) {
+	signer := makeTestSigner(t)
+	s, _ := openStoreWith(t, 64*1024)
+	guid := fsuefi.EFIImageSecurityDatabaseGUID
+	attrs := fsuefi.AttrNonVolatile | fsuefi.AttrBootServiceAccess | fsuefi.AttrRuntimeAccess
+	first := []byte("first-")
+	second := []byte("second")
+	ts1 := fsuefi.EFITimeFromGoTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	ts2 := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+
+	if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs, first, ts1, signer); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if err := fsuefi.WriteAuthenticatedVariable(s, "db", guid, attrs|fsuefi.AttrAppendWrite, second, ts2, signer); err != nil {
+		t.Fatalf("append write: %v", err)
+	}
+	v, err := s.Get("db", guid)
 	if err != nil {
-		t.Fatalf("ParseAuthentication2 on stored data: %v", err)
+		t.Fatal(err)
 	}
-	if parsed.CertType != fsuefi.EFICertTypePKCS7GUID {
-		t.Fatalf("stored cert type mismatch: %v", parsed.CertType)
+	if string(v.Data) != "first-second" {
+		t.Fatalf("data = %q, want the two writes appended", v.Data)
 	}
-	descLen := 16 + binary.LittleEndian.Uint32(v.Data[16:])
-	if !bytes.Equal(v.Data[descLen:], data) {
-		t.Fatal("stored data tail does not match original signature list")
+	if v.Attributes&fsuefi.AttrAppendWrite != 0 {
+		t.Fatal("APPEND_WRITE must not be a stored attribute")
+	}
+	if !bytes.Equal(v.TimeStamp[:], ts2.Marshal()) {
+		t.Fatalf("TimeStamp = %x, want the appending descriptor's %x", v.TimeStamp, ts2.Marshal())
 	}
 }

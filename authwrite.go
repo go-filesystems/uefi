@@ -256,13 +256,16 @@ func ParseAuthentication2(b []byte) (Authentication2, error) {
 
 // WriteAuthenticatedVariable performs a time-based authenticated write of a
 // Secure Boot variable into store. It builds the EFI_VARIABLE_AUTHENTICATION_2
-// descriptor, signs the time-to-be-signed payload with signer, prepends the
-// descriptor to data and writes the result with the
-// AttrTimeBasedAuthenticatedWriteAccess attribute set.
+// descriptor and signs the time-to-be-signed payload with signer (refusing a
+// signer that fails), then stores data with the
+// AttrTimeBasedAuthenticatedWriteAccess attribute set and the descriptor's
+// TimeStamp in the variable header.
 //
-// The resulting on-disk variable Data is exactly what edk2's
-// VariableServicesSmm expects from a SetVariable() call with an
-// EFI_VARIABLE_AUTHENTICATION_2 prefix: [descriptor || data].
+// The on-disk Data is the payload alone, as edk2's AuthService.c stores it: the
+// descriptor authenticates the SetVariable() call and is not part of the value
+// (before v0.6.0 it was stored in front of data, which firmware then read back
+// as part of the signature list). With AttrAppendWrite the data is appended to
+// an existing value and the attribute is not stored.
 //
 // This constructs and signs the payload only; the store backend does not
 // itself verify the signature (firmware does that at runtime). attrs, if zero,
@@ -274,19 +277,32 @@ func WriteAuthenticatedVariable(s VariableStore, name string, guid GUID, attrs A
 	}
 	attrs |= AttrTimeBasedAuthenticatedWriteAccess
 
-	desc, err := BuildAuthentication2(name, guid, attrs, data, ts, signer)
-	if err != nil {
+	if _, err := BuildAuthentication2(name, guid, attrs, data, ts, signer); err != nil {
 		return err
 	}
-	payload := make([]byte, 0, len(desc)+len(data))
-	payload = append(payload, desc...)
-	payload = append(payload, data...)
+	// The descriptor authenticates the SetVariable() call; it is not part of
+	// the value. edk2 AuthService.c (ProcessVariableWithTimeAuth / VerifyTimeBasedPayload)
+	// takes Payload = Data + AUTHINFO2_SIZE and stores only that, with the
+	// descriptor's TimeStamp in the header. So the stored Data is data alone.
+	// The descriptor is still built above, so a signer that cannot sign is
+	// refused; use BuildAuthentication2 for the bytes a SetVariable() takes.
+	stored := data
+	storedAttrs := attrs
+	if attrs&AttrAppendWrite != 0 {
+		// EFI_VARIABLE_APPEND_WRITE appends to an existing value and is not
+		// itself a stored attribute (edk2 skips the replay compare for it,
+		// AuthService.c VerifyTimeBasedPayload, and records the new TimeStamp).
+		storedAttrs &^= AttrAppendWrite
+		if old, err := s.Get(name, guid); err == nil {
+			stored = append(append([]byte(nil), old.Data...), data...)
+		}
+	}
 
 	v := Variable{
 		Name:       name,
 		GUID:       guid,
-		Attributes: attrs,
-		Data:       payload,
+		Attributes: storedAttrs,
+		Data:       stored,
 	}
 	// The header TimeStamp is the descriptor's (UEFI 2.10 §8.2.2): the next
 	// time-based write is checked against it. Ignored by a non-authenticated
