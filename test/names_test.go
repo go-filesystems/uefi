@@ -109,6 +109,30 @@ func TestRenameResolvesEscapedName(t *testing.T) {
 	}
 }
 
+// A variable literally named like another's escaped form wins: the exact name
+// is looked up before the escaped one.
+func TestExactNameWinsOverEscapedForm(t *testing.T) {
+	s := namesStore(t, "a/b", "a%2Fb")
+	d, err := s.ReadFile("a%2Fb")
+	if err != nil || string(d) != "a%2Fb" {
+		t.Fatalf("ReadFile(a%%2Fb) = %q, %v; want the literal variable", d, err)
+	}
+}
+
+func TestRenameOfMissingVariableIsNotExistAndCreatesNothing(t *testing.T) {
+	s := namesStore(t, "ok")
+	err := s.Rename("nope", "x")
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Rename(nope, x) err = %v, want ErrNotExist", err)
+	}
+	if _, err := s.Get("x", fsuefi.DefaultNamespaceGUID); err == nil {
+		t.Fatal("Rename of a missing variable created the destination")
+	}
+	if len(s.List()) != 1 {
+		t.Fatalf("store changed: %d variables", len(s.List()))
+	}
+}
+
 func TestWriteAndRenameRefuseUnsafeNames(t *testing.T) {
 	s := namesStore(t, "ok")
 	for _, n := range []string{"../x", "a/b", "a\\b", "n\x00", "..", "."} {
