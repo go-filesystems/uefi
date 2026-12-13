@@ -53,6 +53,22 @@ func TestBuildAuthentication2RefusesAKeyThatCannotSign(t *testing.T) {
 	}
 }
 
+// failingDelete is a store whose Delete fails with an error that is not "not found".
+type failingDelete struct{ fsuefi.VariableStore }
+
+func (failingDelete) Delete(string, fsuefi.GUID) error { return errors.New("disk on fire") }
+
+// Only "not found" means the variable is already gone; any other Delete error
+// must reach the caller.
+func TestEmptyAuthenticatedWritePropagatesDeleteError(t *testing.T) {
+	signer := makeTestSigner(t)
+	s, _ := openStoreWith(t, 64*1024)
+	ts := fsuefi.EFITimeFromGoTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	if err := fsuefi.WriteAuthenticatedVariable(failingDelete{s}, "v", fsuefi.EFIVariableGUID, testAttrs, nil, ts, signer); err == nil {
+		t.Fatal("a failing Delete was swallowed")
+	}
+}
+
 func TestEmptyAuthenticatedWriteDeletes(t *testing.T) {
 	signer := makeTestSigner(t)
 	s, _ := openStoreWith(t, 64*1024)
@@ -154,11 +170,15 @@ func TestAppendDedupLeavesOtherVariablesAndRefusesMalformed(t *testing.T) {
 	binary.LittleEndian.PutUint32(bigList[16:], uint32(len(a)+1))
 	hdrTooBig := append([]byte(nil), a...)
 	binary.LittleEndian.PutUint32(hdrTooBig[20:], 1000)
+	// header 16 bytes past the list: the unsigned payload length wraps to a
+	// multiple of SignatureSize, so only the header check refuses it.
+	hdrWraps := append([]byte(nil), a...)
+	binary.LittleEndian.PutUint32(hdrWraps[20:], 36)
 	ragged := append([]byte(nil), a...)
 	binary.LittleEndian.PutUint32(ragged[24:], 7)
 	for name, bad := range map[string][]byte{
 		"truncated": trunc, "zero SignatureSize": zeroSig, "list larger than data": bigList,
-		"header larger than list": hdrTooBig, "ragged payload": ragged, "short": []byte("abc"),
+		"header larger than list": hdrTooBig, "header wraps": hdrWraps, "ragged payload": ragged, "short": []byte("abc"),
 		"list size under header": func() []byte {
 			x := append([]byte(nil), a...)
 			binary.LittleEndian.PutUint32(x[16:], 10)
